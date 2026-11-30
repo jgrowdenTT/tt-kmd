@@ -47,10 +47,6 @@
 #define KER_SPA_BASE_Q0      0x19D8000000ULL
 #define KER_SCRATCH2_OFFSET  0x10110ULL
 #define KER_SCRATCH0_OFFSET  0x10100ULL
-/* SCRATCH[15], the "debug" scratch-reg in the MMK/qsr1a1 SMC board DTS. Coverage heap hand-off. */
-#define KER_SCRATCH_DEBUG_OFFSET 0x10178ULL
-#define KER_HEAP_MARKER      "GCOV_HEAP_CHUNK "
-#define KER_HEAP_WAIT_MS     2000
 #define KER_VUART_MAGIC       0x775e21a1u
 #define KER_VUART_MAX_CAP     8192u
 #define KER_VUART_POLL_US     10000
@@ -119,11 +115,6 @@ struct host_state {
 	/* Pending stdout bytes, flushed in one write per drain span. */
 	unsigned char obuf[8192];
 	size_t olen;
-	/* Coverage heap hand-off marker matcher (see heap_handoff()). */
-	size_t mpos;
-	int in_digits;
-	char digits[16];
-	size_t ndigits;
 };
 
 static struct termios g_term_old;
@@ -472,127 +463,6 @@ static int out_put(struct host_state *hs, unsigned char c)
 	return 0;
 }
 
-/*
- * Coverage heap hand-off. The firmware prints "GCOV_HEAP_CHUNK <size>" and then stores the local
- * address of a heap buffer in the debug scratch reg. Read those bytes from SRAM, hex-encode them
- * into the stream in place of the marker line (the format coverage.py already parses), then clear
- * the reg to acknowledge the chunk so the firmware can free it.
- */
-static int heap_handoff(struct host_state *hs, size_t size)
-{
-	uint64_t reg_spa = g_spa_base + KER_SCRATCH_DEBUG_OFFSET;
-	uint64_t value = 0;
-	uint64_t spa;
-	unsigned int waited = 0;
-	size_t off = 0;
-	int rc;
-
-	rc = out_flush(hs);
-	if (rc) {
-		return rc;
-	}
-
-	for (;;) {
-		rc = read64_ioctl(hs->fd, reg_spa, &value);
-		if (rc) {
-			return rc;
-		}
-		if ((value & 0xffffffffULL) != 0) {
-			break;
-		}
-		if (waited >= KER_HEAP_WAIT_MS) {
-			return -ETIMEDOUT;
-		}
-		usleep(1000);
-		waited++;
-	}
-
-	if ((value & 0xffffffffULL) < KER_SMC_CORE_LOCAL_BASE) {
-		return -EINVAL;
-	}
-	spa = g_spa_base + ((value & 0xffffffffULL) - KER_SMC_CORE_LOCAL_BASE);
-
-	while (off < size) {
-		unsigned char tmp[KER_READ_SPAN_MAX];
-		size_t n = size - off;
-
-		if (n > sizeof(tmp)) {
-			n = sizeof(tmp);
-		}
-		rc = read_span(hs->fd, spa + off, tmp, n);
-		if (rc) {
-			return rc;
-		}
-		for (size_t i = 0; i < n; i++) {
-			static const char hex_digits[] = "0123456789abcdef";
-
-			rc = out_put(hs, (unsigned char)hex_digits[tmp[i] >> 4]);
-			if (rc) {
-				return rc;
-			}
-			rc = out_put(hs, (unsigned char)hex_digits[tmp[i] & 0xf]);
-			if (rc) {
-				return rc;
-			}
-		}
-		off += n;
-	}
-
-	return write32_ioctl(hs->fd, reg_spa, 0);
-}
-
-/* Feed one byte of the device's TX stream through the marker matcher and on to stdout. */
-static int feed_byte(struct host_state *hs, unsigned char c)
-{
-	const char *marker = KER_HEAP_MARKER;
-	int rc;
-
-	if (hs->in_digits) {
-		/* The VUART stream uses CRLF line endings, so the marker line ends in "\r\n". */
-		if (c == '\r') {
-			return 0;
-		}
-		if (c >= '0' && c <= '9' && hs->ndigits < sizeof(hs->digits) - 1) {
-			hs->digits[hs->ndigits++] = (char)c;
-			return 0;
-		}
-		if (c != '\n' || hs->ndigits == 0) {
-			/* Malformed marker: drop it and resume normal forwarding instead of wedging. */
-			fprintf(stderr, "\r\ncoverage heap marker malformed, ignoring\r\n");
-			hs->in_digits = 0;
-			hs->ndigits = 0;
-			return 0;
-		}
-		hs->digits[hs->ndigits] = '\0';
-		hs->in_digits = 0;
-		return heap_handoff(hs, (size_t)strtoul(hs->digits, NULL, 10));
-	}
-
-	if (c == (unsigned char)marker[hs->mpos]) {
-		hs->mpos++;
-		if (marker[hs->mpos] == '\0') {
-			hs->mpos = 0;
-			hs->in_digits = 1;
-			hs->ndigits = 0;
-		}
-		return 0;
-	}
-
-	if (hs->mpos > 0) {
-		/* A partial marker did not complete: emit what matched, then re-check this byte. */
-		for (size_t i = 0; i < hs->mpos; i++) {
-			rc = out_put(hs, (unsigned char)marker[i]);
-			if (rc) {
-				return rc;
-			}
-		}
-		hs->mpos = 0;
-		return feed_byte(hs, c);
-	}
-
-	return out_put(hs, c);
-}
-
 static int drain_device_tx(struct host_state *hs)
 {
 	int rc;
@@ -634,7 +504,7 @@ static int drain_device_tx(struct host_state *hs)
 			break;
 		}
 		for (uint32_t i = 0; i < n && rc == 0; i++) {
-			rc = feed_byte(hs, out[i]);
+			rc = out_put(hs, out[i]);
 		}
 		if (rc == 0) {
 			rc = out_flush(hs);

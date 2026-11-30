@@ -604,15 +604,18 @@ static uint64_t scratch_spa(unsigned int idx)
     return g_spa_base + KER_SCRATCH_BASE_OFFSET + ((uint64_t)idx * KER_SCRATCH_STRIDE);
 }
 
+/* Settle time before the post-reset register dump: long enough for the SMC to have run past reset. */
+#define POST_RESET_DUMP_DELAY_US 10000
+
 static int dump_post_reset_registers(int fd)
 {
     int rc;
     uint32_t val;
     unsigned int i;
 
-    usleep(1000000);
-    printf("Post-reset register dump after 1s (base=0x%012llx):\n",
-           (unsigned long long)g_spa_base);
+    usleep(POST_RESET_DUMP_DELAY_US);
+    printf("Post-reset register dump after %u ms (base=0x%012llx):\n",
+           POST_RESET_DUMP_DELAY_US / 1000, (unsigned long long)g_spa_base);
 
     rc = read32_ioctl(fd, reset_ctrl_spa(), &val);
     if (rc) {
