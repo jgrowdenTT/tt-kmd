@@ -87,6 +87,14 @@
  * I3C in reset (i3c_reset_n, bit 0, clear) until BL0 releases it. */
 #define KER_PERIPHERAL_RESETS_OFFSET  0x20A0ULL
 #define KER_PERIPHERAL_RESETS_DEFAULT 0x10000000u
+/* SMC reset unit SS_COLD_RESET_N (local 0xC0002040): one cold reset_n per subsystem, 0 = held in reset.
+ * A core reset leaves it alone, so D2D tiles BL1 released stay out of reset and their links stay trained. Parking
+ * clears only the bits that hold D2D tiles: Keraunos RST_ID_D2D0..4, Mimir MIMIR_RST_D2D0/1, and on Quasar the SMN
+ * its tiles are reached through. Everything else, k0's PCIe among it, is left as it is. */
+#define KER_SS_COLD_RESET_N_OFFSET    0x2040ULL
+#define KER_SS_D2D_MASK_KERAUNOS      0x000001F0u
+#define KER_SS_D2D_MASK_MIMIR         0x00110000u
+#define KER_SS_D2D_MASK_QUASAR        0x00000002u
 /* BL0 owns SRAM below 0xC0066400. */
 #define KER_SMC_BL1_RESET_VECTOR 0xC0066400ULL
 #define KER_SMC_BL0_RESET_VECTOR 0xC0040000ULL
@@ -507,6 +515,39 @@ static int parse_topology_arg(const char *arg, enum topology *topo)
     return 0;
 }
 
+/*
+ * The topology a ttsim VM was launched with: launch.sh passes it to QEMU as the SMBIOS type 11 OEM string
+ * TTSIM_TOPOLOGY=<name>. Returns -ENOENT outside such a VM.
+ */
+static int topology_from_smbios(char *name, size_t name_len)
+{
+    static const char key[] = "TTSIM_TOPOLOGY=";
+
+    for (int i = 0; i < 8; i++) {
+        char path[64];
+        char buf[512];
+        FILE *f;
+        size_t len;
+
+        snprintf(path, sizeof(path), "/sys/firmware/dmi/entries/11-%d/raw", i);
+        f = fopen(path, "rb");
+        if (f == NULL) {
+            continue;
+        }
+        len = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[len] = '\0';
+        /* The strings follow the formatted area, each NUL-terminated. */
+        for (size_t off = (len > 1) ? (uint8_t)buf[1] : len; off < len; off += strlen(buf + off) + 1) {
+            if (!strncmp(buf + off, key, sizeof(key) - 1)) {
+                snprintf(name, name_len, "%s", buf + off + sizeof(key) - 1);
+                return 0;
+            }
+        }
+    }
+    return -ENOENT;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr, "Usage:\n");
@@ -515,6 +556,7 @@ static void usage(const char *prog)
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --kbl1 <build_dir> [-r <hex_addr>] [device_id]\n", prog);
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --blop5 --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [device_id]\n", prog);
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --bl0 [device_id]\n", prog);
+    fprintf(stderr, "  %s --bl0 [--topology <mmk|qsr1a1|qsr3a2>] [device_id]\n", prog);
     fprintf(stderr, "  k = SPA base 0x12020..., m0..m3 = SPA base 0x1300/0x1308/0x1310/0x1318..., m = m1, q0 = SPA base 0x19D8... (Q0)\n");
     fprintf(stderr, "  QSR3.A2 only: k1 = 0x12220..., m4/m5 = 0x1320/0x1328..., q1/q2 = 0x1BD8/0x1DD8...\n");
     fprintf(stderr, "  0 = hold SMC RISC-V in reset\n");
@@ -525,11 +567,14 @@ static void usage(const char *prog)
     fprintf(stderr, "  --topology = required with --sysbuild; mmk (Mimir), qsr1a1 (Quasar) or qsr3a2 (Quasar + K1) image set\n");
     fprintf(stderr, "  --skip-bl0p5-load = (with --sysbuild) don't launch K BL0/BL0P5; start at the bundle-ready poll\n");
     fprintf(stderr, "  --bl0 = hold reset, wipe SRAM, set RESET_VECTOR[0] to 0xC0040000, release reset\n");
+    fprintf(stderr, "  --bl0 with no chiplet = park every chiplet of the topology in BL0, as --sysbuild does first;\n");
+    fprintf(stderr, "      without --topology, the topology comes from the VM's SMBIOS TTSIM_TOPOLOGY OEM string\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s k 0\n", prog);
     fprintf(stderr, "  %s k 1 3\n", prog);
     fprintf(stderr, "  %s m --kbl1 build\n", prog);
     fprintf(stderr, "  %s --sysbuild build --topology mmk\n", prog);
+    fprintf(stderr, "  %s --bl0\n", prog);
     fprintf(stderr, "  %s k --blop5 --sysbuild build --topology qsr1a1\n", prog);
 }
 
@@ -704,6 +749,42 @@ static int reset_peripherals(int fd)
     return rc;
 }
 
+/* The SS_COLD_RESET_N bits that hold the current chiplet's D2D tiles, by its SPA base. */
+static uint32_t d2d_cold_reset_mask(void)
+{
+    switch (g_spa_base) {
+    case KER_SPA_BASE_K:
+    case KER_SPA_BASE_K1:
+        return KER_SS_D2D_MASK_KERAUNOS;
+    case KER_SPA_BASE_Q0:
+    case KER_SPA_BASE_Q1:
+    case KER_SPA_BASE_Q2:
+        return KER_SS_D2D_MASK_QUASAR;
+    default:
+        return KER_SS_D2D_MASK_MIMIR;
+    }
+}
+
+/* Put the chiplet's D2D tiles back into cold reset, which drops every link through them. */
+static int reset_d2d_tiles(int fd)
+{
+    uint64_t spa = g_spa_base + KER_SS_COLD_RESET_N_OFFSET;
+    uint32_t mask = d2d_cold_reset_mask();
+    uint32_t val = 0;
+    int rc;
+
+    rc = read32_ioctl(fd, spa, &val);
+    if (rc == 0) {
+        printf("SS_COLD_RESET_N [0x%012llx] = 0x%08x -> 0x%08x (D2D tiles held in cold reset)\n",
+               (unsigned long long)spa, val, val & ~mask);
+        rc = write32_ioctl(fd, spa, val & ~mask);
+    }
+    if (rc) {
+        fprintf(stderr, "SS_COLD_RESET_N (0x%012llx) failed: %s\n", (unsigned long long)spa, strerror(-rc));
+    }
+    return rc;
+}
+
 static int set_reset_state(int fd, uint32_t requested_state);
 
 static int do_bl0_boot(int fd)
@@ -714,6 +795,9 @@ static int do_bl0_boot(int fd)
     if (rc) return rc;
 
     rc = reset_peripherals(fd);
+    if (rc) return rc;
+
+    rc = reset_d2d_tiles(fd);
     if (rc) return rc;
 
     rc = clear_scratch_regs(fd);
@@ -1397,6 +1481,14 @@ static int do_sysbuild_bl0_boot(int fd, enum topology topo)
         count = sizeof(qsr3a2_bases) / sizeof(qsr3a2_bases[0]);
     }
 
+    /* Hold every core before any D2D tile drops, so no running firmware uses a link as it goes down. */
+    for (size_t i = 0; i < count; i++) {
+        g_spa_base = bases[i];
+        rc = set_reset_state(fd, 0u);
+        if (rc) {
+            return rc;
+        }
+    }
     for (size_t i = 0; i < count; i++) {
         g_spa_base = bases[i];
         rc = do_bl0_boot(fd);
@@ -1558,6 +1650,41 @@ int main(int argc, char **argv)
             argc -= 2;
             break;
         }
+    }
+
+    /* --bl0 with no chiplet: park every chiplet of the topology in BL0, as the --sysbuild flow does first. */
+    if (argc >= 2 && argc <= 3 && !strcmp(argv[1], "--bl0")) {
+        char smbios_topology[32];
+
+        if (argc == 3) {
+            dev_id = strtol(argv[2], &endptr, 0);
+            if (*argv[2] == '\0' || *endptr != '\0' || dev_id < 0) {
+                fprintf(stderr, "Invalid device_id '%s'\n", argv[2]);
+                return 2;
+            }
+        }
+        if (topology_arg == NULL) {
+            if (topology_from_smbios(smbios_topology, sizeof(smbios_topology))) {
+                fprintf(stderr, "--bl0 with no chiplet needs --topology outside a ttsim VM\n");
+                usage(argv[0]);
+                return 2;
+            }
+            topology_arg = smbios_topology;
+            printf("Topology %s (from SMBIOS)\n", topology_arg);
+        }
+        if (parse_topology_arg(topology_arg, &topology)) {
+            fprintf(stderr, "Invalid topology '%s'. Expected mmk, qsr1a1 or qsr3a2.\n", topology_arg);
+            return 2;
+        }
+        snprintf(dev_path, sizeof(dev_path), "/dev/tenstorrent/%ld", dev_id);
+        fd = open_tt_dev(dev_path, KERAUNOS_PCI_DEVICE_ID);
+        if (fd < 0) {
+            fprintf(stderr, "open %s failed: %s\n", dev_path, strerror(-fd));
+            return 1;
+        }
+        rc = do_sysbuild_bl0_boot(fd, topology);
+        close(fd);
+        return rc ? 1 : 0;
     }
 
     if (argc < 3) {
