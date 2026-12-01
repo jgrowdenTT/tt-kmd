@@ -43,6 +43,12 @@
 #define KER_SPA_BASE_M2 0x1310000000ULL
 #define KER_SPA_BASE_M3 0x1318000000ULL
 #define KER_SPA_BASE_Q0 0x19D8000000ULL
+/* QSR3.A2 only */
+#define KER_SPA_BASE_K1 0x1222000000ULL
+#define KER_SPA_BASE_M4 0x1320000000ULL
+#define KER_SPA_BASE_M5 0x1328000000ULL
+#define KER_SPA_BASE_Q1 0x1BD8000000ULL
+#define KER_SPA_BASE_Q2 0x1DD8000000ULL
 #define KER_SCRATCH_DEBUG_OFFSET 0x10178ULL /* SCRATCH[15] */
 
 #define TT_COV_MAGIC        0x56434f47U
@@ -245,6 +251,8 @@ static int parse_mode(const char *arg)
 	static const struct { const char *name; uint64_t base; } modes[] = {
 		{"k", KER_SPA_BASE_K}, {"m0", KER_SPA_BASE_M0}, {"m1", KER_SPA_BASE_M1},
 		{"m2", KER_SPA_BASE_M2}, {"m3", KER_SPA_BASE_M3}, {"q0", KER_SPA_BASE_Q0},
+		{"k1", KER_SPA_BASE_K1}, {"m4", KER_SPA_BASE_M4}, {"m5", KER_SPA_BASE_M5},
+		{"q1", KER_SPA_BASE_Q1}, {"q2", KER_SPA_BASE_Q2},
 	};
 
 	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
@@ -294,7 +302,7 @@ static int parse_file(const char *path)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"usage: %s <k|m0|m1|m2|m3|q0> <device_id> [-o file] [-i idle_ms]\n"
+		"usage: %s <k|k1|m0-m5|q0-q2> <device_id> [-o file] [-i idle_ms]\n"
 		"       %s --parse <batch.bin>\n", prog, prog);
 }
 
