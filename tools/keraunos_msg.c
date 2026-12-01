@@ -46,6 +46,12 @@
 #define SMC_SPA_BASE_M2 0x1310000000ULL
 #define SMC_SPA_BASE_M3 0x1318000000ULL
 #define SMC_SPA_BASE_Q0 0x19D8000000ULL
+/* QSR3.A2 only */
+#define SMC_SPA_BASE_K1 0x1222000000ULL
+#define SMC_SPA_BASE_M4 0x1320000000ULL
+#define SMC_SPA_BASE_M5 0x1328000000ULL
+#define SMC_SPA_BASE_Q1 0x1BD8000000ULL
+#define SMC_SPA_BASE_Q2 0x1DD8000000ULL
 
 /* Cold Scratch 3 register (msgqueue_info pointer), dts addr 0xc000280c */
 #define SMC_COLD_SCRATCH3_OFFSET 0x280cULL
@@ -151,6 +157,16 @@ static int parse_mode_arg(const char *arg)
 		g_spa_base = SMC_SPA_BASE_M3;
 	} else if (!strcasecmp(arg, "q0")) {
 		g_spa_base = SMC_SPA_BASE_Q0;
+	} else if (!strcasecmp(arg, "k1")) {
+		g_spa_base = SMC_SPA_BASE_K1;
+	} else if (!strcasecmp(arg, "m4")) {
+		g_spa_base = SMC_SPA_BASE_M4;
+	} else if (!strcasecmp(arg, "m5")) {
+		g_spa_base = SMC_SPA_BASE_M5;
+	} else if (!strcasecmp(arg, "q1")) {
+		g_spa_base = SMC_SPA_BASE_Q1;
+	} else if (!strcasecmp(arg, "q2")) {
+		g_spa_base = SMC_SPA_BASE_Q2;
 	} else {
 		return -EINVAL;
 	}
@@ -229,10 +245,10 @@ static int open_tt_dev(const char *path, uint16_t expected_device_id)
 static void usage(const char *prog)
 {
 	fprintf(stderr, "Usage:\n");
-	fprintf(stderr, "  %s <k|m0|m1|m2|m3|q0> <word0> [word1] ... [word7]\n", prog);
+	fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> <word0> [word1] ... [word7]\n", prog);
 	fprintf(stderr, "\n");
 	fprintf(stderr, "Send up to 8 words as message data to firmware.\n");
-	fprintf(stderr, "k uses SPA base 0x12020..., m0 uses SPA base 0x13000...., m1 uses SPA base 0x13080...., m2/m3 use 0x13100.../0x13180...., q0 uses SPA base 0x19D8....\n");
+	fprintf(stderr, "k uses SPA base 0x12020..., m0 uses SPA base 0x13000...., m1 uses SPA base 0x13080...., m2/m3 use 0x13100.../0x13180...., q0 uses SPA base 0x19D8....; QSR3.A2 adds k1 (0x12220...), m4/m5 (0x13200.../0x13280...), q1/q2 (0x1BD8.../0x1DD8...)\n");
 	fprintf(stderr, "Device is fixed to /dev/tenstorrent/0.\n");
 	fprintf(stderr, "\n");
 	fprintf(stderr, "Examples:\n");
@@ -448,7 +464,7 @@ int main(int argc, char **argv)
 
 	rc = parse_mode_arg(argv[1]);
 	if (rc) {
-		fprintf(stderr, "Invalid mode '%s'. Expected 'k', 'm0', 'm1', 'm2', 'm3' or 'q0'.\n", argv[1]);
+		fprintf(stderr, "Invalid mode '%s'. Expected 'k', 'k1', 'm0'-'m5' or 'q0'-'q2'.\n", argv[1]);
 		usage(argv[0]);
 		return 1;
 	}
