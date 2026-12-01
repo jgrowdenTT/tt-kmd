@@ -24,13 +24,16 @@
 //
 // Run:
 //   ./keraunos_reset <0|1> [device_id]
-//   ./keraunos_reset --sysbuild <dir> --topology <mmk|qsr1a1> [--skip-bl0p5-load] [device_id]
+//   ./keraunos_reset --sysbuild <dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load] [device_id]
 //
 // --topology selects the chip family the sysbuild images are staged for:
 //   mmk    : BL0 wipes M0, M1, K; BUN2 = kbl1[0], mbl1[1], d2d[2];
 //            BUN3 = kmis[0], mmis[1]
 //   qsr1a1 : BL0 wipes M0, M1, M2, M3, Q0, K; BUN2 = kbl1[0], mbl1[1], d2d[2], qbl1[4];
 //            BUN3 = kmis[0], mmis[1], qmis[2]
+//   qsr3a2 : BL0 wipes M0-M5, Q0-Q2, K1, K; BUN2 = kbl1[0], mbl1[1], d2d[2], qbl1[4], k1bl1[5];
+//            BUN3 = kmis[0], mmis[1], qmis[2], k1mis[3]. K (k0) boots everything else, K1
+//            included; K1 runs its own BL1/MIS (sysbuild images bl1_keraunos_k1, mis_keraunos_k1).
 //
 
 #include <dirent.h>
@@ -67,12 +70,23 @@
 #define KER_SPA_BASE_M2         0x1310000000ULL
 #define KER_SPA_BASE_M3         0x1318000000ULL
 #define KER_SPA_BASE_Q0         0x19D8000000ULL
+/* QSR3.A2 only */
+#define KER_SPA_BASE_K1         0x1222000000ULL
+#define KER_SPA_BASE_M4         0x1320000000ULL
+#define KER_SPA_BASE_M5         0x1328000000ULL
+#define KER_SPA_BASE_Q1         0x1BD8000000ULL
+#define KER_SPA_BASE_Q2         0x1DD8000000ULL
 #define KER_RESET_CTRL_OFFSET   0x10020ULL
 #define KER_RESET_VECTOR0_OFFSET 0x10000ULL
 #define KER_SCRATCH_BASE_OFFSET 0x10100ULL
 #define KER_SCRATCH_STRIDE      0x8ULL
 #define KER_SCRATCH_DUMP_COUNT  4u
 #define KER_SCRATCH_CLEAR_COUNT 16u  /* covers indices 0-15, above our highest use of [12] */
+/* SMC reset unit PERIPHERAL_RESETS (local 0xC00020A0). A core reset leaves the I3C endpoint alone, so an
+ * OCCP transfer aborted by an earlier run would still be pending when BL0 starts. The reset value holds
+ * I3C in reset (i3c_reset_n, bit 0, clear) until BL0 releases it. */
+#define KER_PERIPHERAL_RESETS_OFFSET  0x20A0ULL
+#define KER_PERIPHERAL_RESETS_DEFAULT 0x10000000u
 /* BL0 owns SRAM below 0xC0066400. */
 #define KER_SMC_BL1_RESET_VECTOR 0xC0066400ULL
 #define KER_SMC_BL0_RESET_VECTOR 0xC0040000ULL
@@ -125,6 +139,9 @@
  * slots; BUN2 slot 3 is the GDDR params slot in the chiplet-boot overlays, so skip it. */
 #define BUN2_QUASAR_BL1_TOC_INDEX        4u
 #define BUN3_QUASAR_MIS_TOC_INDEX        2u
+/* QSR3.A2 secondary Keraunos (k1) image slots, after the Quasar ones */
+#define BUN2_K1_BL1_TOC_INDEX            5u
+#define BUN3_K1_MIS_TOC_INDEX            3u
 #define BUNDLE_POLL_TIMEOUT_US           100000000u  /* 100 s */
 
 struct tenstorrent_get_device_info {
@@ -469,6 +486,7 @@ enum topology {
     TOPO_NONE = 0,
     TOPO_MMK,
     TOPO_QSR1A1,
+    TOPO_QSR3A2,
 };
 
 static int parse_topology_arg(const char *arg, enum topology *topo)
@@ -481,6 +499,8 @@ static int parse_topology_arg(const char *arg, enum topology *topo)
         *topo = TOPO_MMK;
     } else if (!strcasecmp(arg, "qsr1a1")) {
         *topo = TOPO_QSR1A1;
+    } else if (!strcasecmp(arg, "qsr3a2")) {
+        *topo = TOPO_QSR3A2;
     } else {
         return -EINVAL;
     }
@@ -490,18 +510,19 @@ static int parse_topology_arg(const char *arg, enum topology *topo)
 static void usage(const char *prog)
 {
     fprintf(stderr, "Usage:\n");
-    fprintf(stderr, "  %s --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1> [--skip-bl0p5-load] [device_id]\n", prog);
-    fprintf(stderr, "  %s <k|m0|m1|m2|m3|q0> <0|1> [device_id]\n", prog);
-    fprintf(stderr, "  %s <k|m0|m1|m2|m3|q0> --kbl1 <build_dir> [-r <hex_addr>] [device_id]\n", prog);
-    fprintf(stderr, "  %s <k|m0|m1|m2|m3|q0> --blop5 --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1> [device_id]\n", prog);
-    fprintf(stderr, "  %s <k|m0|m1|m2|m3|q0> --bl0 [device_id]\n", prog);
+    fprintf(stderr, "  %s --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load] [device_id]\n", prog);
+    fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> <0|1> [device_id]\n", prog);
+    fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --kbl1 <build_dir> [-r <hex_addr>] [device_id]\n", prog);
+    fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --blop5 --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [device_id]\n", prog);
+    fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --bl0 [device_id]\n", prog);
     fprintf(stderr, "  k = SPA base 0x12020..., m0..m3 = SPA base 0x1300/0x1308/0x1310/0x1318..., m = m1, q0 = SPA base 0x19D8... (Q0)\n");
+    fprintf(stderr, "  QSR3.A2 only: k1 = 0x12220..., m4/m5 = 0x1320/0x1328..., q1/q2 = 0x1BD8/0x1DD8...\n");
     fprintf(stderr, "  0 = hold SMC RISC-V in reset\n");
     fprintf(stderr, "  1 = release SMC RISC-V from reset\n");
     fprintf(stderr, "  --kbl1 = hold reset, load <build_dir>/zephyr/zephyr.bin, release reset\n");
     fprintf(stderr, "  -r <hex_addr> = (with -i/--kbl1 only) load/execute from this local address instead of the default\n");
     fprintf(stderr, "  --blop5 --sysbuild = boot blop5 using all images from a sysbuild directory\n");
-    fprintf(stderr, "  --topology = required with --sysbuild; mmk (Mimir) or qsr1a1 (Quasar) image set\n");
+    fprintf(stderr, "  --topology = required with --sysbuild; mmk (Mimir), qsr1a1 (Quasar) or qsr3a2 (Quasar + K1) image set\n");
     fprintf(stderr, "  --skip-bl0p5-load = (with --sysbuild) don't launch K BL0/BL0P5; start at the bundle-ready poll\n");
     fprintf(stderr, "  --bl0 = hold reset, wipe SRAM, set RESET_VECTOR[0] to 0xC0040000, release reset\n");
     fprintf(stderr, "Examples:\n");
@@ -530,6 +551,16 @@ static int parse_mode_arg(const char *arg)
         g_spa_base = KER_SPA_BASE_M3;
     } else if (!strcasecmp(arg, "q0")) {
         g_spa_base = KER_SPA_BASE_Q0;
+    } else if (!strcasecmp(arg, "k1")) {
+        g_spa_base = KER_SPA_BASE_K1;
+    } else if (!strcasecmp(arg, "m4")) {
+        g_spa_base = KER_SPA_BASE_M4;
+    } else if (!strcasecmp(arg, "m5")) {
+        g_spa_base = KER_SPA_BASE_M5;
+    } else if (!strcasecmp(arg, "q1")) {
+        g_spa_base = KER_SPA_BASE_Q1;
+    } else if (!strcasecmp(arg, "q2")) {
+        g_spa_base = KER_SPA_BASE_Q2;
     } else {
         return -EINVAL;
     }
@@ -658,6 +689,21 @@ static int clear_scratch_regs(int fd)
     return 0;
 }
 
+static int reset_peripherals(int fd)
+{
+    uint64_t spa = g_spa_base + KER_PERIPHERAL_RESETS_OFFSET;
+    int rc;
+
+    printf("PERIPHERAL_RESETS [0x%012llx] = 0x%08x (I3C held in reset)\n",
+           (unsigned long long)spa, KER_PERIPHERAL_RESETS_DEFAULT);
+    rc = write32_ioctl(fd, spa, KER_PERIPHERAL_RESETS_DEFAULT);
+    if (rc) {
+        fprintf(stderr, "write PERIPHERAL_RESETS (0x%012llx) failed: %s\n",
+                (unsigned long long)spa, strerror(-rc));
+    }
+    return rc;
+}
+
 static int set_reset_state(int fd, uint32_t requested_state);
 
 static int do_bl0_boot(int fd)
@@ -665,6 +711,9 @@ static int do_bl0_boot(int fd)
     int rc;
 
     rc = set_reset_state(fd, 0u);
+    if (rc) return rc;
+
+    rc = reset_peripherals(fd);
     if (rc) return rc;
 
     rc = clear_scratch_regs(fd);
@@ -1125,18 +1174,22 @@ static int stat_image(const char *path, const char *what, uint64_t *size)
 
 /*
  * Boot blop5 with the sysbuild images. mbl1/mmis are the Mimir images. qbl1/qmis are
- * the Quasar images and are staged alongside them when non-NULL (qsr1a1 only).
+ * the Quasar images and are staged alongside them when non-NULL (qsr1a1, qsr3a2).
+ * k1bl1/k1mis are the secondary Keraunos (k1) images, staged when non-NULL (qsr3a2); k0's
+ * BL1 loads them onto k1.
  */
 static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
                          const char *mbl1_path, const char *d2d_path, const char *kmis_path,
                          const char *mmis_path, const char *qbl1_path, const char *qmis_path,
+                         const char *k1bl1_path, const char *k1mis_path,
                          int skip_bl0p5_load)
 {
     int rc;
     uint32_t val;
     uint64_t bl1_size, mbl1_size, d2d_size, kmis_size, mmis_size, qbl1_size = 0, qmis_size = 0;
-    struct bundle_img bun2[4];
-    struct bundle_img bun3[3];
+    uint64_t k1bl1_size = 0, k1mis_size = 0;
+    struct bundle_img bun2[5];
+    struct bundle_img bun3[4];
     size_t bun2_n = 0;
     size_t bun3_n = 0;
 
@@ -1153,8 +1206,14 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
     if (qmis_path && (rc = stat_image(qmis_path, "qmis", &qmis_size))) {
         return rc;
     }
+    if (k1bl1_path && (rc = stat_image(k1bl1_path, "k1bl1", &k1bl1_size))) {
+        return rc;
+    }
+    if (k1mis_path && (rc = stat_image(k1mis_path, "k1mis", &k1mis_size))) {
+        return rc;
+    }
 
-    /* BUN2 slots: 0 = K BL1, 1 = Mimir BL1, 2 = D2D, 4 = Quasar BL1 (3 is GDDR params) */
+    /* BUN2 slots: 0 = K BL1, 1 = Mimir BL1, 2 = D2D, 4 = Quasar BL1, 5 = K1 BL1 (3 is GDDR params) */
     bun2[bun2_n++] = (struct bundle_img){
         .toc_index = 0, .type = BUNDLE_IMG_TYPE_BL1, .path = bl1_path, .size = bl1_size,
         .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
@@ -1173,8 +1232,15 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
             .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
         };
     }
+    if (k1bl1_path) {
+        bun2[bun2_n++] = (struct bundle_img){
+            .toc_index = BUN2_K1_BL1_TOC_INDEX, .type = BUNDLE_IMG_TYPE_BL1,
+            .path = k1bl1_path, .size = k1bl1_size,
+            .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
+        };
+    }
 
-    /* BUN3 slots: 0 = K MIS (must be first), 1 = Mimir MIS, 2 = Quasar MIS */
+    /* BUN3 slots: 0 = K MIS (must be first), 1 = Mimir MIS, 2 = Quasar MIS, 3 = K1 MIS */
     bun3[bun3_n++] = (struct bundle_img){
         .toc_index = 0, .type = BUNDLE_IMG_TYPE_MIS, .path = kmis_path, .size = kmis_size,
         .load_addr = KER_SMC_KMIS_LOAD_ADDR, .entry_point = KER_SMC_KMIS_LOAD_ADDR,
@@ -1187,6 +1253,13 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
         bun3[bun3_n++] = (struct bundle_img){
             .toc_index = BUN3_QUASAR_MIS_TOC_INDEX, .type = BUNDLE_IMG_TYPE_MIS,
             .path = qmis_path, .size = qmis_size,
+            .load_addr = KER_SMC_KMIS_LOAD_ADDR, .entry_point = KER_SMC_KMIS_LOAD_ADDR,
+        };
+    }
+    if (k1mis_path) {
+        bun3[bun3_n++] = (struct bundle_img){
+            .toc_index = BUN3_K1_MIS_TOC_INDEX, .type = BUNDLE_IMG_TYPE_MIS,
+            .path = k1mis_path, .size = k1mis_size,
             .load_addr = KER_SMC_KMIS_LOAD_ADDR, .entry_point = KER_SMC_KMIS_LOAD_ADDR,
         };
     }
@@ -1306,6 +1379,12 @@ static int do_sysbuild_bl0_boot(int fd, enum topology topo)
         KER_SPA_BASE_M0, KER_SPA_BASE_M1, KER_SPA_BASE_M2, KER_SPA_BASE_M3,
         KER_SPA_BASE_Q0, KER_SPA_BASE_K,
     };
+    /* K1 is parked in BL0 like the other remotes; K (k0) boots it later. */
+    static const uint64_t qsr3a2_bases[] = {
+        KER_SPA_BASE_M0, KER_SPA_BASE_M1, KER_SPA_BASE_M2, KER_SPA_BASE_M3,
+        KER_SPA_BASE_M4, KER_SPA_BASE_M5, KER_SPA_BASE_Q0, KER_SPA_BASE_Q1,
+        KER_SPA_BASE_Q2, KER_SPA_BASE_K1, KER_SPA_BASE_K,
+    };
     const uint64_t *bases = mmk_bases;
     size_t count = sizeof(mmk_bases) / sizeof(mmk_bases[0]);
     int rc;
@@ -1313,6 +1392,9 @@ static int do_sysbuild_bl0_boot(int fd, enum topology topo)
     if (topo == TOPO_QSR1A1) {
         bases = qsr1a1_bases;
         count = sizeof(qsr1a1_bases) / sizeof(qsr1a1_bases[0]);
+    } else if (topo == TOPO_QSR3A2) {
+        bases = qsr3a2_bases;
+        count = sizeof(qsr3a2_bases) / sizeof(qsr3a2_bases[0]);
     }
 
     for (size_t i = 0; i < count; i++) {
@@ -1435,6 +1517,8 @@ int main(int argc, char **argv)
     char *mmis_path = NULL;
     char *qbl1_path = NULL;
     char *qmis_path = NULL;
+    char *k1bl1_path = NULL;
+    char *k1mis_path = NULL;
     char *sysbuild_path = NULL;
     char *topology_arg = NULL;
     enum topology topology = TOPO_NONE;
@@ -1451,7 +1535,7 @@ int main(int argc, char **argv)
     int fd;
     int rc;
 
-    /* Pre-scan: extract --topology <mmk|qsr1a1> or --topology=<mmk|qsr1a1> from anywhere */
+    /* Pre-scan: extract --topology <mmk|qsr1a1|qsr3a2> or --topology=<mmk|qsr1a1|qsr3a2> from anywhere */
     for (int topo_i = 1; topo_i < argc; topo_i++) {
         if (!strncmp(argv[topo_i], "--topology=", sizeof("--topology=") - 1)) {
             topology_arg = argv[topo_i] + sizeof("--topology=") - 1;
@@ -1658,12 +1742,12 @@ int main(int argc, char **argv)
 
     if (sysbuild_path) {
         if (!topology_arg) {
-            fprintf(stderr, "--sysbuild requires --topology <mmk|qsr1a1>\n");
+            fprintf(stderr, "--sysbuild requires --topology <mmk|qsr1a1|qsr3a2>\n");
             usage(argv[0]);
             return 2;
         }
         if (parse_topology_arg(topology_arg, &topology)) {
-            fprintf(stderr, "Invalid topology '%s'. Expected 'mmk' or 'qsr1a1'.\n", topology_arg);
+            fprintf(stderr, "Invalid topology '%s'. Expected 'mmk', 'qsr1a1' or 'qsr3a2'.\n", topology_arg);
             usage(argv[0]);
             return 2;
         }
@@ -1701,12 +1785,21 @@ int main(int argc, char **argv)
         d2d_path = make_d2d_image_path_from_sysbuild(sysbuild_path);
         kmis_path = make_image_path_from_sysbuild(sysbuild_path, "mis");
         mmis_path = make_image_path_from_sysbuild(sysbuild_path, "mis_mimir");
-        if (topology == TOPO_QSR1A1) {
+        if (topology == TOPO_QSR1A1 || topology == TOPO_QSR3A2) {
             qbl1_path = make_image_path_from_sysbuild(sysbuild_path, "bl1_quasar");
             qmis_path = make_image_path_from_sysbuild(sysbuild_path, "mis_quasar");
+            if (!qbl1_path || !qmis_path) {
+                return 1;
+            }
         }
-        if (!blop5_path || !image_path || !mbl1_path || !d2d_path || !kmis_path || !mmis_path ||
-            (topology == TOPO_QSR1A1 && (!qbl1_path || !qmis_path))) {
+        if (topology == TOPO_QSR3A2) {
+            k1bl1_path = make_image_path_from_sysbuild(sysbuild_path, "bl1_keraunos_k1");
+            k1mis_path = make_image_path_from_sysbuild(sysbuild_path, "mis_keraunos_k1");
+            if (!k1bl1_path || !k1mis_path) {
+                return 1;
+            }
+        }
+        if (!blop5_path || !image_path || !mbl1_path || !d2d_path || !kmis_path || !mmis_path) {
             return 1;
         }
     }
@@ -1718,6 +1811,7 @@ int main(int argc, char **argv)
             { blop5_path, "bl0p5" }, { image_path, "bl1" }, { mbl1_path, "mbl1" },
             { d2d_path, "d2d" }, { kmis_path, "kmis" }, { mmis_path, "mmis" },
             { qbl1_path, "qbl1" }, { qmis_path, "qmis" },
+            { k1bl1_path, "k1bl1" }, { k1mis_path, "k1mis" },
         };
         for (size_t i = 0; i < sizeof(imgs) / sizeof(imgs[0]); i++) {
             if (imgs[i].path && (rc = stat_image(imgs[i].path, imgs[i].what, &sz)) != 0) {
@@ -1744,7 +1838,8 @@ int main(int argc, char **argv)
 
         g_spa_base = KER_SPA_BASE_K;
         rc = do_blop5_boot(fd, blop5_path, image_path, mbl1_path, d2d_path,
-                   kmis_path, mmis_path, qbl1_path, qmis_path, skip_bl0p5_load);
+                   kmis_path, mmis_path, qbl1_path, qmis_path, k1bl1_path, k1mis_path,
+                               skip_bl0p5_load);
         if (rc) {
             close(fd);
             return 1;
@@ -1752,7 +1847,8 @@ int main(int argc, char **argv)
     } else if (image_mode) {
         if (blop5_mode) {
             rc = do_blop5_boot(fd, blop5_path, image_path, mbl1_path, d2d_path,
-                               kmis_path, mmis_path, qbl1_path, qmis_path, skip_bl0p5_load);
+                               kmis_path, mmis_path, qbl1_path, qmis_path, k1bl1_path, k1mis_path,
+                               skip_bl0p5_load);
             if (rc) {
                 close(fd);
                 return 1;
