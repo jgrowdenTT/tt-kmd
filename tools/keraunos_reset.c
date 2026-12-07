@@ -25,7 +25,7 @@
 // Run:
 //   ./keraunos_reset <0|1> [device_id]
 //   ./keraunos_reset --sysbuild <dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load]
-//                    [--gddr-image <file>] [device_id]
+//                    [--gddr-image <file>] [--pause] [device_id]
 //
 // --topology selects the chip family the sysbuild images are staged for:
 //   mmk    : BL0 wipes M0, M1, K; BUN2 = kbl1[0], mbl1[1], d2d[2];
@@ -210,6 +210,27 @@ struct tenstorrent_noc_block_io {
 };
 
 static uint64_t g_spa_base = KER_SPA_BASE_K;
+
+/* --pause: wait for Enter at critical boot-flow steps (off by default) */
+static int g_pause;
+
+static void pause_step(const char *next_step)
+{
+    int c;
+
+    if (!g_pause) {
+        return;
+    }
+    printf("[pause] Next: %s -- press Enter to continue...", next_step);
+    fflush(stdout);
+    while ((c = getchar()) != '\n' && c != EOF) {
+    }
+    if (c == EOF) {
+        /* stdin closed: don't spin on every later pause, just stop pausing */
+        printf("\n[pause] stdin closed; continuing without further pauses\n");
+        g_pause = 0;
+    }
+}
 
 static int read32_ioctl(int fd, uint64_t spa, uint32_t *value)
 {
@@ -581,6 +602,7 @@ static void usage(const char *prog)
     fprintf(stderr, "  -r <hex_addr> = (with -i/--kbl1 only) load/execute from this local address instead of the default\n");
     fprintf(stderr, "  --blop5 --sysbuild = boot blop5 using all images from a sysbuild directory\n");
     fprintf(stderr, "  --topology = required with --sysbuild; mmk (Mimir), qsr1a1 (Quasar) or qsr3a2 (Quasar + K1) image set\n");
+    fprintf(stderr, "  --pause = (with --sysbuild) wait for Enter before each critical boot step\n");
     fprintf(stderr, "  --skip-bl0p5-load = (with --sysbuild) don't launch K BL0/BL0P5; start at the bundle-ready poll\n");
     fprintf(stderr, "  --gddr-image = (with --sysbuild) Mimir GDDR image for BUN2 slot 3; default\n"
                     "      <sysbuild>/bl1_mimir/zephyr/gddr_image.bin when bl1_mimir has CONFIG_MEMC_TT_MIMIR\n");
@@ -1518,6 +1540,7 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
         goto wait_for_bundle_ready;
     }
 
+    pause_step("K: hold in reset, boot BL0 to init SEP-safe region");
     /* Hold the core in reset */
     rc = set_reset_state(fd, 0u);
     if (rc) return rc;
@@ -1537,6 +1560,7 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
     rc = set_reset_state(fd, 0u);
     if (rc) return rc;
 
+    pause_step("K: load BUN1 and BL0P5");
     /* Load BUN1 to its stage */
     rc = write_bun1_to_staging(fd);
     if (rc) return rc;
@@ -1548,6 +1572,7 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
     rc = verify_image_at_spa(fd, blop5_path, local_addr_to_spa(KER_SMC_BL0P5_LOAD_ADDR));
     if (rc) return rc;
 
+    pause_step("K: release reset into BL0P5");
     /* Aim the reset vector at BL0P5 */
     rc = set_reset_vector(fd, KER_SMC_BL0P5_LOAD_ADDR);
     if (rc) return rc;
@@ -1563,6 +1588,7 @@ wait_for_bundle_ready:
                          HOST_BOOT_STATE_WAIT_FOR_BUNDLE);
     if (rc) return rc;
 
+    pause_step("stage BUN2 bundle");
     /* C+D) Write bundle manifest, TOC entries, and images into the staging area */
     rc = write_bun2_to_staging(fd, bun2, bun2_n, bl1_load);
     if (rc) return rc;
@@ -1578,6 +1604,7 @@ wait_for_bundle_ready:
                           BUNDLE_READY_FOR_VALIDATION_BIT);
     if (rc) return rc;
 
+    pause_step("confirm BUN2 validation");
     /* F) Confirm the bundle is valid */
     rc = read32_ioctl(fd, local_addr_to_spa(KER_BUNDLE_VALIDATION_LOCAL), &val);
     if (rc) return rc;
@@ -1591,6 +1618,7 @@ wait_for_bundle_ready:
                          HOST_BOOT_STATE_WAIT_FOR_BUNDLE);
     if (rc) return rc;
 
+    pause_step("stage BUN3 (MIS) bundle");
     /* BUN2 is consumed; reuse its staging area for the BUN3 MIS bundle. */
     rc = write_mis_bundle_to_staging(fd, bun3, bun3_n, bl1_load);
     if (rc) return rc;
@@ -1604,6 +1632,7 @@ wait_for_bundle_ready:
                           BUNDLE_READY_FOR_VALIDATION_BIT);
     if (rc) return rc;
 
+    pause_step("confirm BUN3 validation");
     rc = read32_ioctl(fd, local_addr_to_spa(KER_BUNDLE_VALIDATION_LOCAL), &val);
     if (rc) return rc;
     rc = write32_ioctl(fd, local_addr_to_spa(KER_BUNDLE_VALIDATION_LOCAL),
@@ -1646,6 +1675,7 @@ static int do_sysbuild_bl0_boot(int fd, enum topology topo)
         count = sizeof(qsr3a2_bases) / sizeof(qsr3a2_bases[0]);
     }
 
+    pause_step("hold every core in reset");
     /* Hold every core before any D2D tile drops, so no running firmware uses a link as it goes down. */
     for (size_t i = 0; i < count; i++) {
         g_spa_base = bases[i];
@@ -1654,6 +1684,7 @@ static int do_sysbuild_bl0_boot(int fd, enum topology topo)
             return rc;
         }
     }
+    pause_step("BL0 pre-boot of each chiplet (reset peripherals/D2D, wipe SRAM, park in BL0)");
     for (size_t i = 0; i < count; i++) {
         g_spa_base = bases[i];
         rc = do_bl0_boot(fd);
@@ -1876,6 +1907,17 @@ int main(int argc, char **argv)
             blop5_mode = 1;
             for (int blop5_j = blop5_i; blop5_j < argc - 1; blop5_j++) {
                 argv[blop5_j] = argv[blop5_j + 1];
+            }
+            argc -= 1;
+            break;
+        }
+    }
+
+    for (int pause_i = 1; pause_i < argc; pause_i++) {
+        if (!strcmp(argv[pause_i], "--pause")) {
+            g_pause = 1;
+            for (int pause_j = pause_i; pause_j < argc - 1; pause_j++) {
+                argv[pause_j] = argv[pause_j + 1];
             }
             argc -= 1;
             break;
