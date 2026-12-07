@@ -24,7 +24,8 @@
 //
 // Run:
 //   ./keraunos_reset <0|1> [device_id]
-//   ./keraunos_reset --sysbuild <dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load] [device_id]
+//   ./keraunos_reset --sysbuild <dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load]
+//                    [--gddr-image <file>] [device_id]
 //
 // --topology selects the chip family the sysbuild images are staged for:
 //   mmk    : BL0 wipes M0, M1, K; BUN2 = kbl1[0], mbl1[1], d2d[2];
@@ -35,8 +36,18 @@
 //            BUN3 = kmis[0], mmis[1], qmis[2], k1mis[3]. K (k0) boots everything else, K1
 //            included; K1 runs its own BL1/MIS (sysbuild images bl1_keraunos_k1, mis_keraunos_k1).
 //
+// Each BL1's TOC load address and entry point come from the zephyr.elf next to its zephyr.bin
+// (lowest PT_LOAD address with file data, and e_entry), so they follow the board's ram0.
+//
+// BUN2 slot 3 holds the Mimir GDDR image (the GDDR params, plus for silicon GDDR the controller
+// and PHY regconfigs and PHY uController images), which K BL1 copies to each Mimir once it pings
+// ready. It is staged when bl1_mimir is built with CONFIG_MEMC_TT_MIMIR (default file
+// <sysbuild>/bl1_mimir/zephyr/gddr_image.bin) or given with --gddr-image; otherwise slot 3
+// stays empty and K copies nothing.
+//
 
 #include <dirent.h>
+#include <elf.h>
 #include <pwd.h>
 #include <errno.h>
 #include <ctype.h>
@@ -90,16 +101,16 @@
 /* SMC reset unit SS_COLD_RESET_N (local 0xC0002040): one cold reset_n per subsystem, 0 = held in reset.
  * A core reset leaves it alone, so D2D tiles BL1 released stay out of reset and their links stay trained. Parking
  * clears only the bits that hold D2D tiles: Keraunos RST_ID_D2D0..4, Mimir MIMIR_RST_D2D0/1, and on Quasar the SMN
- * its tiles are reached through. Everything else, k0's PCIe among it, is left as it is. */
+ * its tiles are reached through; and on Mimir the GDDR tiles with their CCEs (MIMIR_RST_GDDR0/1, MIMIR_RST_CCE0/1
+ * with DEBUG and TL1), which memc releases again. Everything else, k0's PCIe among it, is left as it is. */
 #define KER_SS_COLD_RESET_N_OFFSET    0x2040ULL
 #define KER_SS_D2D_MASK_KERAUNOS      0x000001F0u
 #define KER_SS_D2D_MASK_MIMIR         0x00110000u
+#define KER_SS_GDDR_MASK_MIMIR        0x11007700u
 #define KER_SS_D2D_MASK_QUASAR        0x00000002u
 /* BL0 owns SRAM below 0xC0066400. */
 #define KER_SMC_BL1_RESET_VECTOR 0xC0066400ULL
 #define KER_SMC_BL0_RESET_VECTOR 0xC0040000ULL
-/* BL1 execute address: 128KB from the end of ram0 (0xC015b000 - 0x20000). */
-#define KER_SMC_BL1_EXEC_ADDR    0xC013B000ULL
 #define KER_SMC_SRAM_BASE 0xC0060000ULL
 #define KER_SMC_SRAM_SIZE 0x00100000ULL
 /* Bundle staging area is the upper 512KB of SRAM */
@@ -143,8 +154,12 @@
 #define BUNDLE_TOC_IMG_TYPE_BL1_HI       0x0000314cu  /* high 32b of FW_BUNDLE_IMG_TYPE_SMC_BL1 */
 #define BUNDLE_TOC_IMG_TYPE_MIS_LO       0x42434d53u  /* low  32b of FW_BUNDLE_IMG_TYPE_SMC_MIS */
 #define BUNDLE_TOC_IMG_TYPE_MIS_HI       0x0000324cu  /* high 32b of FW_BUNDLE_IMG_TYPE_SMC_MIS */
+/* Mimir GDDR image slot: gddr-image-toc-index in the chiplet-boot overlays */
+#define BUN2_GDDR_IMAGE_TOC_INDEX        3u
+#define GDDR_IMAGE_MAX_SIZE              0xb4bf8u     /* TT_GDDR_IMAGE_MAX_SIZE */
+#define GDDR_IMAGE_MAGIC                 0x304d4947u  /* MEMC_TT_MIMIR_GDDR_IMAGE_MAGIC, "GIM0" */
 /* Quasar image slots. Mimir uses BUN2 0/1/2 and BUN3 0/1, so Quasar takes the next free
- * slots; BUN2 slot 3 is the GDDR params slot in the chiplet-boot overlays, so skip it. */
+ * slots; BUN2 slot 3 is the GDDR image slot. */
 #define BUN2_QUASAR_BL1_TOC_INDEX        4u
 #define BUN3_QUASAR_MIS_TOC_INDEX        2u
 /* QSR3.A2 secondary Keraunos (k1) image slots, after the Quasar ones */
@@ -551,7 +566,8 @@ static int topology_from_smbios(char *name, size_t name_len)
 static void usage(const char *prog)
 {
     fprintf(stderr, "Usage:\n");
-    fprintf(stderr, "  %s --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load] [device_id]\n", prog);
+    fprintf(stderr, "  %s --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [--skip-bl0p5-load]\n"
+                    "      [--gddr-image <file>] [device_id]\n", prog);
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> <0|1> [device_id]\n", prog);
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --kbl1 <build_dir> [-r <hex_addr>] [device_id]\n", prog);
     fprintf(stderr, "  %s <k|k1|m0-m5|q0-q2> --blop5 --sysbuild <sysbuild_dir> --topology <mmk|qsr1a1|qsr3a2> [device_id]\n", prog);
@@ -566,6 +582,8 @@ static void usage(const char *prog)
     fprintf(stderr, "  --blop5 --sysbuild = boot blop5 using all images from a sysbuild directory\n");
     fprintf(stderr, "  --topology = required with --sysbuild; mmk (Mimir), qsr1a1 (Quasar) or qsr3a2 (Quasar + K1) image set\n");
     fprintf(stderr, "  --skip-bl0p5-load = (with --sysbuild) don't launch K BL0/BL0P5; start at the bundle-ready poll\n");
+    fprintf(stderr, "  --gddr-image = (with --sysbuild) Mimir GDDR image for BUN2 slot 3; default\n"
+                    "      <sysbuild>/bl1_mimir/zephyr/gddr_image.bin when bl1_mimir has CONFIG_MEMC_TT_MIMIR\n");
     fprintf(stderr, "  --bl0 = hold reset, wipe SRAM, set RESET_VECTOR[0] to 0xC0040000, release reset\n");
     fprintf(stderr, "  --bl0 with no chiplet = park every chiplet of the topology in BL0, as --sysbuild does first;\n");
     fprintf(stderr, "      without --topology, the topology comes from the VM's SMBIOS TTSIM_TOPOLOGY OEM string\n");
@@ -749,7 +767,7 @@ static int reset_peripherals(int fd)
     return rc;
 }
 
-/* The SS_COLD_RESET_N bits that hold the current chiplet's D2D tiles, by its SPA base. */
+/* The SS_COLD_RESET_N bits parked for the current chiplet, by its SPA base: its D2D tiles, and on Mimir its GDDR tiles. */
 static uint32_t d2d_cold_reset_mask(void)
 {
     switch (g_spa_base) {
@@ -761,11 +779,11 @@ static uint32_t d2d_cold_reset_mask(void)
     case KER_SPA_BASE_Q2:
         return KER_SS_D2D_MASK_QUASAR;
     default:
-        return KER_SS_D2D_MASK_MIMIR;
+        return KER_SS_D2D_MASK_MIMIR | KER_SS_GDDR_MASK_MIMIR;
     }
 }
 
-/* Put the chiplet's D2D tiles back into cold reset, which drops every link through them. */
+/* Put the chiplet's D2D (and Mimir GDDR) tiles back into cold reset, which drops every link through them. */
 static int reset_d2d_tiles(int fd)
 {
     uint64_t spa = g_spa_base + KER_SS_COLD_RESET_N_OFFSET;
@@ -775,7 +793,7 @@ static int reset_d2d_tiles(int fd)
 
     rc = read32_ioctl(fd, spa, &val);
     if (rc == 0) {
-        printf("SS_COLD_RESET_N [0x%012llx] = 0x%08x -> 0x%08x (D2D tiles held in cold reset)\n",
+        printf("SS_COLD_RESET_N [0x%012llx] = 0x%08x -> 0x%08x (D2D/GDDR tiles held in cold reset)\n",
                (unsigned long long)spa, val, val & ~mask);
         rc = write32_ioctl(fd, spa, val & ~mask);
     }
@@ -1217,11 +1235,14 @@ static int write_bundle(int fd, uint64_t payload_rel, struct bundle_img *imgs, s
 
 /*
  * BUN2 (read by BL0P5): manifest at the BL1 reset vector, TOC right after it.
- * Must stay below BL0P5's load address, which BL0P5 is still executing from.
+ * Must stay below BL0P5's load address, which BL0P5 is still executing from, and
+ * below K BL1's load address, where BL0P5 copies K BL1 out of it.
  */
-static int write_bun2_to_staging(int fd, struct bundle_img *imgs, size_t n)
+static int write_bun2_to_staging(int fd, struct bundle_img *imgs, size_t n, uint64_t kbl1_load)
 {
-    return write_bundle(fd, BUNDLE_MANIFEST_SIZE, imgs, n, 4, KER_SMC_BL0P5_LOAD_ADDR);
+    uint64_t limit = kbl1_load < KER_SMC_BL0P5_LOAD_ADDR ? kbl1_load : KER_SMC_BL0P5_LOAD_ADDR;
+
+    return write_bundle(fd, BUNDLE_MANIFEST_SIZE, imgs, n, 4, limit);
 }
 
 /*
@@ -1229,7 +1250,8 @@ static int write_bun2_to_staging(int fd, struct bundle_img *imgs, size_t n)
  * jumped to in place, so it must be the first image (TOC index 0) and the TOC has to
  * end exactly where it starts. Must stay below BL1, which is still executing.
  */
-static int write_mis_bundle_to_staging(int fd, struct bundle_img *imgs, size_t n)
+static int write_mis_bundle_to_staging(int fd, struct bundle_img *imgs, size_t n,
+                                       uint64_t kbl1_load)
 {
     uint32_t entry_count = bundle_entry_count(imgs, n);
     uint64_t payload_rel;
@@ -1241,7 +1263,7 @@ static int write_mis_bundle_to_staging(int fd, struct bundle_img *imgs, size_t n
 
     payload_rel = KER_SMC_KMIS_LOAD_ADDR - KER_SMC_BL1_RESET_VECTOR - bundle_data_start(entry_count);
     printf("K-MIS placed at local=0x%08llx\n", (unsigned long long)KER_SMC_KMIS_LOAD_ADDR);
-    return write_bundle(fd, payload_rel, imgs, n, 8, KER_SMC_BL1_EXEC_ADDR);
+    return write_bundle(fd, payload_rel, imgs, n, 8, kbl1_load);
 }
 
 static int stat_image(const char *path, const char *what, uint64_t *size)
@@ -1257,6 +1279,127 @@ static int stat_image(const char *path, const char *what, uint64_t *size)
 }
 
 /*
+ * Where a Zephyr BL1 loads and starts. zephyr.bin is the image's loadable segments from
+ * the lowest load address on, so it loads at the lowest PT_LOAD physical address with
+ * file data and starts at e_entry, both read from the zephyr.elf next to it.
+ */
+static int image_load_info(const char *bin_path, const char *what, uint64_t *load_addr,
+                           uint64_t *entry_point)
+{
+    static const char bin_name[] = "zephyr.bin";
+    size_t len = strlen(bin_path);
+    char elf_path[PATH_MAX];
+    uint64_t lowest = UINT64_MAX;
+    Elf64_Ehdr eh;
+    FILE *f;
+    int rc = -EINVAL;
+
+    if (len < sizeof(bin_name) - 1 || len >= sizeof(elf_path) ||
+        strcmp(bin_path + len - (sizeof(bin_name) - 1), bin_name)) {
+        fprintf(stderr, "%s image %s is not a zephyr.bin; cannot find its ELF\n", what, bin_path);
+        return -EINVAL;
+    }
+    memcpy(elf_path, bin_path, len - 3);
+    memcpy(elf_path + len - 3, "elf", 4);
+
+    f = fopen(elf_path, "rb");
+    if (!f) {
+        rc = -errno;
+        fprintf(stderr, "cannot open %s ELF %s: %s\n", what, elf_path, strerror(errno));
+        return rc;
+    }
+    if (fread(&eh, sizeof(eh), 1, f) != 1 || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_machine != EM_RISCV || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+        fprintf(stderr, "%s: not a little-endian RV64 ELF\n", elf_path);
+        goto out;
+    }
+    for (unsigned int i = 0; i < eh.e_phnum; i++) {
+        Elf64_Phdr ph;
+
+        if (fseek(f, (long)(eh.e_phoff + (uint64_t)i * sizeof(ph)), SEEK_SET) != 0 ||
+            fread(&ph, sizeof(ph), 1, f) != 1) {
+            fprintf(stderr, "%s: truncated program headers\n", elf_path);
+            goto out;
+        }
+        if (ph.p_type == PT_LOAD && ph.p_filesz != 0 && ph.p_paddr < lowest) {
+            lowest = ph.p_paddr;
+        }
+    }
+    if (lowest == UINT64_MAX || eh.e_entry < lowest) {
+        fprintf(stderr, "%s: no loadable segment at or below entry 0x%llx\n", elf_path,
+                (unsigned long long)eh.e_entry);
+        goto out;
+    }
+    *load_addr = lowest;
+    *entry_point = eh.e_entry;
+    printf("%s: load 0x%08llx, entry 0x%08llx\n", what, (unsigned long long)lowest,
+           (unsigned long long)eh.e_entry);
+    rc = 0;
+out:
+    fclose(f);
+    return rc;
+}
+
+/* The GDDR image for the Mimir slot: at most its size, starting with its magic */
+static int check_gddr_image(const char *path, uint64_t *size)
+{
+    const char *what = "GDDR image";
+    uint8_t m[4];
+    uint32_t magic;
+    FILE *f;
+    int rc = stat_image(path, what, size);
+
+    if (rc) return rc;
+    if (*size < sizeof(m) || *size > GDDR_IMAGE_MAX_SIZE) {
+        fprintf(stderr, "%s %s is %llu bytes; the Mimir slot holds %u\n", what, path,
+                (unsigned long long)*size, GDDR_IMAGE_MAX_SIZE);
+        return -EINVAL;
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        rc = -errno;
+        fprintf(stderr, "cannot open %s %s: %s\n", what, path, strerror(errno));
+        return rc;
+    }
+    rc = fread(m, sizeof(m), 1, f) == 1 ? 0 : -EIO;
+    fclose(f);
+    if (rc) return rc;
+    magic = (uint32_t)m[0] | (uint32_t)m[1] << 8 | (uint32_t)m[2] << 16 | (uint32_t)m[3] << 24;
+    if (magic != GDDR_IMAGE_MAGIC) {
+        fprintf(stderr, "%s %s: magic 0x%08x, expected 0x%08x\n", what, path, magic,
+                GDDR_IMAGE_MAGIC);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* 1 if <sysbuild>/<image>/zephyr/.config sets <option>=y, else 0 */
+static int sysbuild_image_has_option(const char *sysbuild_dir, const char *image_name,
+                                     const char *option)
+{
+    char path[PATH_MAX];
+    char line[512];
+    size_t opt_len = strlen(option);
+    int found = 0;
+    FILE *f;
+
+    if (snprintf(path, sizeof(path), "%s/%s/zephyr/.config", sysbuild_dir, image_name) >=
+        (int)sizeof(path)) {
+        return 0;
+    }
+    f = fopen(path, "r");
+    if (!f) {
+        return 0;
+    }
+    while (!found && fgets(line, sizeof(line), f)) {
+        found = !strncmp(line, option, opt_len) && !strcmp(line + opt_len, "=y\n");
+    }
+    fclose(f);
+    return found;
+}
+
+/*
  * Boot blop5 with the sysbuild images. mbl1/mmis are the Mimir images. qbl1/qmis are
  * the Quasar images and are staged alongside them when non-NULL (qsr1a1, qsr3a2).
  * k1bl1/k1mis are the secondary Keraunos (k1) images, staged when non-NULL (qsr3a2); k0's
@@ -1266,13 +1409,15 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
                          const char *mbl1_path, const char *d2d_path, const char *kmis_path,
                          const char *mmis_path, const char *qbl1_path, const char *qmis_path,
                          const char *k1bl1_path, const char *k1mis_path,
-                         int skip_bl0p5_load)
+                         const char *gddr_image_path, int skip_bl0p5_load)
 {
     int rc;
     uint32_t val;
     uint64_t bl1_size, mbl1_size, d2d_size, kmis_size, mmis_size, qbl1_size = 0, qmis_size = 0;
-    uint64_t k1bl1_size = 0, k1mis_size = 0;
-    struct bundle_img bun2[5];
+    uint64_t k1bl1_size = 0, k1mis_size = 0, gddr_image_size = 0;
+    uint64_t bl1_load, bl1_entry, mbl1_load, mbl1_entry;
+    uint64_t qbl1_load = 0, qbl1_entry = 0, k1bl1_load = 0, k1bl1_entry = 0;
+    struct bundle_img bun2[6];
     struct bundle_img bun3[4];
     size_t bun2_n = 0;
     size_t bun3_n = 0;
@@ -1296,31 +1441,51 @@ static int do_blop5_boot(int fd, const char *blop5_path, const char *bl1_path,
     if (k1mis_path && (rc = stat_image(k1mis_path, "k1mis", &k1mis_size))) {
         return rc;
     }
+    if (gddr_image_path && (rc = check_gddr_image(gddr_image_path, &gddr_image_size))) {
+        return rc;
+    }
+    if ((rc = image_load_info(bl1_path, "BL1", &bl1_load, &bl1_entry)) ||
+        (rc = image_load_info(mbl1_path, "mbl1", &mbl1_load, &mbl1_entry))) {
+        return rc;
+    }
+    if (qbl1_path && (rc = image_load_info(qbl1_path, "qbl1", &qbl1_load, &qbl1_entry))) {
+        return rc;
+    }
+    if (k1bl1_path && (rc = image_load_info(k1bl1_path, "k1bl1", &k1bl1_load, &k1bl1_entry))) {
+        return rc;
+    }
 
-    /* BUN2 slots: 0 = K BL1, 1 = Mimir BL1, 2 = D2D, 4 = Quasar BL1, 5 = K1 BL1 (3 is GDDR params) */
+    /* BUN2 slots: 0 = K BL1, 1 = Mimir BL1, 2 = D2D, 3 = GDDR image, 4 = Quasar BL1, 5 = K1 BL1 */
     bun2[bun2_n++] = (struct bundle_img){
         .toc_index = 0, .type = BUNDLE_IMG_TYPE_BL1, .path = bl1_path, .size = bl1_size,
-        .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
+        .load_addr = bl1_load, .entry_point = bl1_entry,
     };
     bun2[bun2_n++] = (struct bundle_img){
         .toc_index = 1, .type = BUNDLE_IMG_TYPE_BL1, .path = mbl1_path, .size = mbl1_size,
-        .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
+        .load_addr = mbl1_load, .entry_point = mbl1_entry,
     };
     bun2[bun2_n++] = (struct bundle_img){
         .toc_index = 2, .type = BUNDLE_IMG_TYPE_BL1, .path = d2d_path, .size = d2d_size,
     };
+    if (gddr_image_path) {
+        /* Data, not code: K BL1 copies it to each Mimir's GDDR image area, so no load/entry */
+        bun2[bun2_n++] = (struct bundle_img){
+            .toc_index = BUN2_GDDR_IMAGE_TOC_INDEX, .type = BUNDLE_IMG_TYPE_BL1,
+            .path = gddr_image_path, .size = gddr_image_size,
+        };
+    }
     if (qbl1_path) {
         bun2[bun2_n++] = (struct bundle_img){
             .toc_index = BUN2_QUASAR_BL1_TOC_INDEX, .type = BUNDLE_IMG_TYPE_BL1,
             .path = qbl1_path, .size = qbl1_size,
-            .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
+            .load_addr = qbl1_load, .entry_point = qbl1_entry,
         };
     }
     if (k1bl1_path) {
         bun2[bun2_n++] = (struct bundle_img){
             .toc_index = BUN2_K1_BL1_TOC_INDEX, .type = BUNDLE_IMG_TYPE_BL1,
             .path = k1bl1_path, .size = k1bl1_size,
-            .load_addr = KER_SMC_BL1_EXEC_ADDR, .entry_point = KER_SMC_BL1_EXEC_ADDR,
+            .load_addr = k1bl1_load, .entry_point = k1bl1_entry,
         };
     }
 
@@ -1399,7 +1564,7 @@ wait_for_bundle_ready:
     if (rc) return rc;
 
     /* C+D) Write bundle manifest, TOC entries, and images into the staging area */
-    rc = write_bun2_to_staging(fd, bun2, bun2_n);
+    rc = write_bun2_to_staging(fd, bun2, bun2_n, bl1_load);
     if (rc) return rc;
 
     /* Signal that the bundle is staged */
@@ -1427,7 +1592,7 @@ wait_for_bundle_ready:
     if (rc) return rc;
 
     /* BUN2 is consumed; reuse its staging area for the BUN3 MIS bundle. */
-    rc = write_mis_bundle_to_staging(fd, bun3, bun3_n);
+    rc = write_mis_bundle_to_staging(fd, bun3, bun3_n, bl1_load);
     if (rc) return rc;
 
     rc = write32_ioctl(fd, local_addr_to_spa(KER_HOST_BOOT_STATE_LOCAL),
@@ -1611,6 +1776,7 @@ int main(int argc, char **argv)
     char *qmis_path = NULL;
     char *k1bl1_path = NULL;
     char *k1mis_path = NULL;
+    char *gddr_image_path = NULL;
     char *sysbuild_path = NULL;
     char *topology_arg = NULL;
     enum topology topology = TOPO_NONE;
@@ -1723,6 +1889,23 @@ int main(int argc, char **argv)
                 argv[skip_j] = argv[skip_j + 1];
             }
             argc -= 1;
+            break;
+        }
+    }
+
+    /* Pre-scan: extract --gddr-image <file> */
+    for (int gp_i = 1; gp_i < argc; gp_i++) {
+        if (!strcmp(argv[gp_i], "--gddr-image")) {
+            if (gp_i + 1 >= argc) {
+                fprintf(stderr, "--gddr-image requires a file argument\n");
+                usage(argv[0]);
+                return 2;
+            }
+            gddr_image_path = argv[gp_i + 1];
+            for (int gp_j = gp_i; gp_j < argc - 2; gp_j++) {
+                argv[gp_j] = argv[gp_j + 2];
+            }
+            argc -= 2;
             break;
         }
     }
@@ -1867,6 +2050,12 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (gddr_image_path && !blop5_mode) {
+        fprintf(stderr, "--gddr-image is only valid with --sysbuild\n");
+        usage(argv[0]);
+        return 2;
+    }
+
     if (sysbuild_path) {
         if (!topology_arg) {
             fprintf(stderr, "--sysbuild requires --topology <mmk|qsr1a1|qsr3a2>\n");
@@ -1929,6 +2118,22 @@ int main(int argc, char **argv)
         if (!blop5_path || !image_path || !mbl1_path || !d2d_path || !kmis_path || !mmis_path) {
             return 1;
         }
+        /* A Mimir BL1 with the memc driver needs its GDDR image from K; one without has none */
+        if (!gddr_image_path) {
+            if (sysbuild_image_has_option(sysbuild_path, "bl1_mimir", "CONFIG_MEMC_TT_MIMIR")) {
+                static char default_image[PATH_MAX];
+
+                if (snprintf(default_image, sizeof(default_image),
+                             "%s/bl1_mimir/zephyr/gddr_image.bin", sysbuild_path) >=
+                    (int)sizeof(default_image)) {
+                    fprintf(stderr, "sysbuild path too long\n");
+                    return 1;
+                }
+                gddr_image_path = default_image;
+            } else {
+                printf("bl1_mimir has no memc driver; BUN2 GDDR image slot left empty\n");
+            }
+        }
     }
 
     /* Check every sysbuild image before touching hardware: the BL0 pre-boot resets chiplets */
@@ -1940,10 +2145,25 @@ int main(int argc, char **argv)
             { qbl1_path, "qbl1" }, { qmis_path, "qmis" },
             { k1bl1_path, "k1bl1" }, { k1mis_path, "k1mis" },
         };
+        const struct { const char *path; const char *what; } bl1s[] = {
+            { image_path, "BL1" }, { mbl1_path, "mbl1" }, { qbl1_path, "qbl1" },
+            { k1bl1_path, "k1bl1" },
+        };
+        uint64_t load, entry;
+
         for (size_t i = 0; i < sizeof(imgs) / sizeof(imgs[0]); i++) {
             if (imgs[i].path && (rc = stat_image(imgs[i].path, imgs[i].what, &sz)) != 0) {
                 return 1;
             }
+        }
+        for (size_t i = 0; i < sizeof(bl1s) / sizeof(bl1s[0]); i++) {
+            if (bl1s[i].path &&
+                (rc = image_load_info(bl1s[i].path, bl1s[i].what, &load, &entry)) != 0) {
+                return 1;
+            }
+        }
+        if (gddr_image_path && check_gddr_image(gddr_image_path, &sz) != 0) {
+            return 1;
         }
     }
 
@@ -1966,7 +2186,7 @@ int main(int argc, char **argv)
         g_spa_base = KER_SPA_BASE_K;
         rc = do_blop5_boot(fd, blop5_path, image_path, mbl1_path, d2d_path,
                    kmis_path, mmis_path, qbl1_path, qmis_path, k1bl1_path, k1mis_path,
-                               skip_bl0p5_load);
+                               gddr_image_path, skip_bl0p5_load);
         if (rc) {
             close(fd);
             return 1;
@@ -1975,7 +2195,7 @@ int main(int argc, char **argv)
         if (blop5_mode) {
             rc = do_blop5_boot(fd, blop5_path, image_path, mbl1_path, d2d_path,
                                kmis_path, mmis_path, qbl1_path, qmis_path, k1bl1_path, k1mis_path,
-                               skip_bl0p5_load);
+                               gddr_image_path, skip_bl0p5_load);
             if (rc) {
                 close(fd);
                 return 1;
