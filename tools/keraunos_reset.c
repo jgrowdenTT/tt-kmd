@@ -108,6 +108,16 @@
 #define KER_SS_D2D_MASK_MIMIR         0x00110000u
 #define KER_SS_GDDR_MASK_MIMIR        0x11007700u
 #define KER_SS_D2D_MASK_QUASAR        0x00000002u
+/* SMC PLL wrapper (local 0xC0003000). A core reset leaves it alone, so CGM outputs that BL0P5 or BL1 moved their
+ * consumers onto (the SMC core clock among them) would still be selected when BL0 starts. Parking hands every CGM
+ * output back to the 100 MHz refclk, as at power-on: the AG (anti-glitch) mux first, then the refclk mux. Keraunos and
+ * Mimir have one select register each; Quasar packs both into AG_MUX_SELECT, whose AWM selects are left alone. The CGM
+ * programming itself is left as it is; nothing runs from it once the muxes are back on refclk. */
+#define KER_PLL_REFCLK_MUX_SELECT_OFFSET 0x3020ULL /* Keraunos/Mimir */
+#define KER_PLL_AG_MUX_SELECT_OFFSET     0x3028ULL /* Keraunos/Mimir */
+#define QSR_PLL_AG_MUX_SELECT_OFFSET     0x3020ULL /* Quasar */
+#define QSR_PLL_CGM_CLKMUX_SEL_MASK      0x000000FFu
+#define QSR_PLL_CGM_AG_MUX_SEL_MASK      0x0000FF00u
 /* BL0 owns SRAM below 0xC0066400. */
 #define KER_SMC_BL1_RESET_VECTOR 0xC0066400ULL
 #define KER_SMC_BL0_RESET_VECTOR 0xC0040000ULL
@@ -825,6 +835,46 @@ static int reset_d2d_tiles(int fd)
     return rc;
 }
 
+static int is_quasar_chiplet(void)
+{
+    return g_spa_base == KER_SPA_BASE_Q0 || g_spa_base == KER_SPA_BASE_Q1 || g_spa_base == KER_SPA_BASE_Q2;
+}
+
+/* Clear the given select bits of one PLL mux register. */
+static int clear_mux_bits(int fd, uint64_t offset, uint32_t mask, const char *name)
+{
+    uint64_t spa = g_spa_base + offset;
+    uint32_t val = 0;
+    int rc;
+
+    rc = read32_ioctl(fd, spa, &val);
+    if (rc == 0) {
+        printf("%s [0x%012llx] = 0x%08x -> 0x%08x\n", name, (unsigned long long)spa, val, val & ~mask);
+        rc = write32_ioctl(fd, spa, val & ~mask);
+    }
+    if (rc) {
+        fprintf(stderr, "%s (0x%012llx) failed: %s\n", name, (unsigned long long)spa, strerror(-rc));
+    }
+    return rc;
+}
+
+/* Put every CGM consumer, the SMC core clock included, back on the 100 MHz refclk. */
+static int reset_smc_clocks(int fd)
+{
+    int rc;
+
+    if (is_quasar_chiplet()) {
+        rc = clear_mux_bits(fd, QSR_PLL_AG_MUX_SELECT_OFFSET, QSR_PLL_CGM_AG_MUX_SEL_MASK,
+                            "AG_MUX_SELECT.cgm_ag_mux_sel");
+        if (rc) return rc;
+        return clear_mux_bits(fd, QSR_PLL_AG_MUX_SELECT_OFFSET, QSR_PLL_CGM_CLKMUX_SEL_MASK,
+                              "AG_MUX_SELECT.cgm_clkmux_sel");
+    }
+    rc = clear_mux_bits(fd, KER_PLL_AG_MUX_SELECT_OFFSET, 0xFFFFFFFFu, "CGM_AG_MUX_SELECT");
+    if (rc) return rc;
+    return clear_mux_bits(fd, KER_PLL_REFCLK_MUX_SELECT_OFFSET, 0xFFFFFFFFu, "CGM_REFCLK_MUX_SELECT");
+}
+
 static int set_reset_state(int fd, uint32_t requested_state);
 
 static int do_bl0_boot(int fd)
@@ -838,6 +888,9 @@ static int do_bl0_boot(int fd)
     if (rc) return rc;
 
     rc = reset_d2d_tiles(fd);
+    if (rc) return rc;
+
+    rc = reset_smc_clocks(fd);
     if (rc) return rc;
 
     rc = clear_scratch_regs(fd);
